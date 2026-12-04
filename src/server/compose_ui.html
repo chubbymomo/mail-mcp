@@ -1,0 +1,281 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Email draft</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: var(--color-background-primary, Canvas);
+    --fg: var(--color-text-primary, CanvasText);
+    --muted: var(--color-text-secondary, GrayText);
+    --line: var(--color-border-primary, color-mix(in srgb, CanvasText 15%, transparent));
+    --accent: var(--color-text-info, #2563eb);
+    --danger: var(--color-text-danger, #b91c1c);
+    --ok: var(--color-text-success, #15803d);
+    --radius: var(--border-radius-md, 8px);
+    font-family: var(--font-sans, system-ui, sans-serif);
+    font-size: var(--font-text-sm-size, 14px);
+  }
+  :root[data-theme="light"] { color-scheme: light; }
+  :root[data-theme="dark"] { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg); }
+  .card { padding: 12px 14px; }
+  .fields { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; align-items: baseline; }
+  .fields dt { color: var(--muted); }
+  .fields dd { margin: 0; overflow-wrap: anywhere; }
+  .subject { font-weight: 600; }
+  .body { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line);
+          white-space: pre-wrap; overflow-wrap: anywhere; max-height: 360px; overflow: auto; }
+  input, textarea { width: 100%; font: inherit; color: inherit; background: transparent;
+                    border: 1px solid var(--line); border-radius: 4px; padding: 4px 6px; }
+  textarea { min-height: 180px; resize: vertical; margin-top: 10px; }
+  .actions { display: flex; gap: 8px; align-items: center; margin-top: 12px; }
+  button { font: inherit; padding: 6px 14px; border-radius: var(--radius); cursor: pointer;
+           border: 1px solid var(--line); background: transparent; color: inherit; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button:disabled { opacity: .5; cursor: default; }
+  .status { color: var(--muted); }
+  .status.error { color: var(--danger); }
+  .status.ok { color: var(--ok); }
+  .note { color: var(--muted); font-size: .9em; margin-top: 6px; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<div class="card">
+  <p id="loading" class="status">Preparing draft…</p>
+  <div id="draft" hidden>
+    <dl class="fields" id="fields"></dl>
+    <div id="body" class="body"></div>
+    <textarea id="body-edit" hidden aria-label="Body"></textarea>
+    <p id="html-note" class="note" hidden>Editing the body sends it as plain text.</p>
+    <div class="actions">
+      <button id="edit" type="button">Edit</button>
+      <button id="send" type="button" class="primary" disabled>Send</button>
+      <span id="status" class="status" role="status"></span>
+    </div>
+  </div>
+</div>
+<script>
+"use strict";
+// MCP Apps view (io.modelcontextprotocol/ui, spec 2026-01-26): JSON-RPC 2.0
+// over postMessage with the host. Nothing is sent until the user presses Send,
+// which asks the host to call the account's existing send tool.
+const PROTOCOL_VERSION = "2026-01-26";
+const $ = (id) => document.getElementById(id);
+
+// ---- JSON-RPC with the host -------------------------------------------------
+let nextId = 1;
+const pending = new Map();
+const post = (msg) => window.parent.postMessage({ jsonrpc: "2.0", ...msg }, "*");
+const notify = (method, params) => post({ method, params });
+function request(method, params) {
+  const id = nextId++;
+  post({ id, method, params });
+  return new Promise((resolve, reject) => pending.set(id, { resolve, reject }));
+}
+
+window.addEventListener("message", (event) => {
+  if (event.source !== window.parent) return;
+  const msg = event.data;
+  if (!msg || msg.jsonrpc !== "2.0") return;
+  if (msg.method === undefined) { // a response to one of our requests
+    const p = pending.get(msg.id);
+    if (!p) return;
+    pending.delete(msg.id);
+    msg.error ? p.reject(new Error(msg.error.message || "Request failed")) : p.resolve(msg.result);
+    return;
+  }
+  switch (msg.method) {
+    case "ui/notifications/tool-input":
+      if (!draft) show(msg.params?.arguments || {}, false);
+      break;
+    case "ui/notifications/tool-result":
+      onToolResult(msg.params || {});
+      break;
+    case "ui/notifications/tool-cancelled":
+      if (!draft) setStatus("Cancelled.", "error");
+      break;
+    case "ui/notifications/host-context-changed":
+      applyHostContext(msg.params || {});
+      break;
+    default:
+      // ui/resource-teardown, ping and anything else we don't act on.
+      if (msg.id !== undefined) post({ id: msg.id, result: {} });
+  }
+});
+
+function applyHostContext(ctx) {
+  if (ctx.theme) document.documentElement.dataset.theme = ctx.theme;
+  const vars = ctx.styles?.variables || {};
+  for (const [name, value] of Object.entries(vars)) {
+    if (value) document.documentElement.style.setProperty(name, value);
+  }
+}
+
+// ---- The draft --------------------------------------------------------------
+let draft = null;      // what Send will use
+let sendable = false;  // true once the server's result (send_tool, from) arrived
+let editing = false;
+let sent = false;
+
+function onToolResult(result) {
+  if (result.isError) {
+    const text = (result.content || []).map((c) => c.text || "").join("\n");
+    $("loading").hidden = false;
+    setStatus(text || "The draft could not be prepared.", "error", $("loading"));
+    return;
+  }
+  let data = result.structuredContent?.data;
+  if (!data) { // hosts that drop structuredContent: the text is the same JSON
+    try { data = JSON.parse(result.content?.[0]?.text || "{}").data; } catch { /* ignore */ }
+  }
+  if (data) show(data, true);
+}
+
+const list = (v) => (Array.isArray(v) ? v : v ? [String(v)] : []);
+
+function show(d, fromServer) {
+  draft = {
+    account_id: d.account_id || "default",
+    from: d.from || "",
+    to: list(d.to), cc: list(d.cc), bcc: list(d.bcc),
+    subject: d.subject || "",
+    body_text: d.body_text ?? null,
+    body_html: d.body_html ?? null,
+    send_tool: d.send_tool || null,
+  };
+  sendable = fromServer && !!draft.send_tool && d.send_enabled !== false;
+  $("loading").hidden = true;
+  $("draft").hidden = false;
+  if (fromServer && d.send_enabled === false) {
+    setStatus("Sending is turned off on this server (MAIL_SMTP_WRITE_ENABLED).", "error");
+  }
+  render();
+}
+
+// Plain text of an HTML body, without running or loading anything from it.
+function htmlToText(html) {
+  return new DOMParser().parseFromString(html, "text/html").body.innerText || "";
+}
+const bodyText = () => draft.body_text ?? (draft.body_html ? htmlToText(draft.body_html) : "");
+
+function row(label, value, key) {
+  const dt = document.createElement("dt");
+  dt.textContent = label;
+  const dd = document.createElement("dd");
+  if (editing && key) {
+    const input = document.createElement("input");
+    input.id = "f-" + key;
+    input.value = Array.isArray(value) ? value.join(", ") : value;
+    input.setAttribute("aria-label", label);
+    dd.append(input);
+  } else {
+    dd.textContent = Array.isArray(value) ? value.join(", ") : value;
+    if (key === "subject") dd.className = "subject";
+  }
+  $("fields").append(dt, dd);
+}
+
+function render() {
+  $("fields").replaceChildren();
+  row("From", draft.from || "(" + draft.account_id + ")");
+  row("To", draft.to, "to");
+  if (editing || draft.cc.length) row("Cc", draft.cc, "cc");
+  if (editing || draft.bcc.length) row("Bcc", draft.bcc, "bcc");
+  row("Subject", draft.subject, "subject");
+  $("body").textContent = bodyText();
+  $("body").hidden = editing;
+  $("body-edit").hidden = !editing;
+  $("html-note").hidden = !(editing && draft.body_html);
+  if (editing) $("body-edit").value = bodyText();
+  $("edit").textContent = editing ? "Done" : "Edit";
+  $("edit").disabled = sent;
+  $("send").disabled = sent || !sendable;
+}
+
+const splitAddresses = (s) => s.split(/[,;\n]/).map((a) => a.trim()).filter(Boolean);
+
+// Copy the edit fields into the draft (no-op outside edit mode).
+function applyEdits() {
+  if (!editing) return;
+  draft.to = splitAddresses($("f-to").value);
+  draft.cc = splitAddresses($("f-cc").value);
+  draft.bcc = splitAddresses($("f-bcc").value);
+  draft.subject = $("f-subject").value.trim();
+  const text = $("body-edit").value;
+  if (text !== bodyText()) {
+    draft.body_text = text;
+    draft.body_html = null; // the HTML no longer matches what the user wrote
+  }
+}
+
+$("edit").addEventListener("click", () => {
+  if (editing) applyEdits();
+  editing = !editing;
+  setStatus("");
+  render();
+});
+
+$("send").addEventListener("click", async () => {
+  if (sent || !sendable) return;
+  applyEdits();
+  if (!draft.to.length) return setStatus("Add at least one recipient.", "error");
+  if (!draft.subject) return setStatus("Add a subject.", "error");
+  editing = false;
+  render();
+  const args = {
+    account_id: draft.account_id,
+    to: draft.to, cc: draft.cc, bcc: draft.bcc,
+    subject: draft.subject,
+  };
+  if (draft.body_text !== null) args.body_text = draft.body_text;
+  if (draft.body_html !== null) args.body_html = draft.body_html;
+
+  $("send").disabled = $("edit").disabled = true;
+  setStatus("Sending…");
+  try {
+    const result = await request("tools/call", { name: draft.send_tool, arguments: args });
+    if (result?.isError) throw new Error((result.content || []).map((c) => c.text || "").join("\n") || "Send failed");
+    sent = true;
+    render();
+    setStatus("Sent.", "ok");
+    // Let the model know, so it doesn't offer to send the draft again.
+    request("ui/update-model-context", {
+      content: [{
+        type: "text",
+        text: `The user sent this email from the compose card (${draft.send_tool}, account ` +
+              `${draft.account_id}): to ${draft.to.join(", ")}, subject "${draft.subject}".`,
+      }],
+    }).catch(() => {});
+  } catch (error) {
+    render();
+    setStatus(error.message || String(error), "error");
+  }
+});
+
+function setStatus(text, kind = "", el = $("status")) {
+  el.textContent = text;
+  el.className = "status" + (kind ? " " + kind : "");
+}
+
+// ---- Size and handshake ------------------------------------------------------
+new ResizeObserver(() => {
+  const el = document.documentElement;
+  notify("ui/notifications/size-changed", { width: el.scrollWidth, height: el.scrollHeight });
+}).observe(document.documentElement);
+
+request("ui/initialize", {
+  protocolVersion: PROTOCOL_VERSION,
+  appInfo: { name: "mail-mcp compose card", version: "1" },
+  appCapabilities: {},
+}).then((result) => {
+  applyHostContext(result?.hostContext || {});
+  notify("ui/notifications/initialized", {});
+}).catch((error) => setStatus("Could not connect to the host: " + error.message, "error", $("loading")));
+</script>
+</body>
+</html>

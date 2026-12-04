@@ -670,6 +670,35 @@ pub struct SmtpSendMessageInput {
     pub attachments: Vec<AttachmentInput>,
 }
 
+/// Input: show a draft as an interactive card (`compose_message`)
+///
+/// Same fields as a simple send. Nothing is sent: the card sends with the
+/// account's existing send tool when the user presses Send.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct ComposeMessageInput {
+    /// Account identifier (defaults to `"default"`)
+    #[serde(default = "default_account_id")]
+    pub account_id: String,
+    /// Recipient email addresses (1..50)
+    pub to: Vec<String>,
+    /// CC recipients (optional, max 50)
+    #[serde(default)]
+    pub cc: Vec<String>,
+    /// BCC recipients (optional, max 50)
+    #[serde(default)]
+    pub bcc: Vec<String>,
+    /// Email subject (1..998 characters)
+    pub subject: String,
+    /// Plain text body (at least one of body_text or body_html required).
+    /// Separate field from `body_html`: never concatenate the two or wrap
+    /// content in pseudo-tags like `<body_text>`; the server rejects them.
+    pub body_text: Option<String>,
+    /// HTML body (at least one of body_text or body_html required).
+    /// Separate field from `body_text`: pass the HTML itself, never wrapped
+    /// in pseudo-tags like `<body_html>`; the server rejects them.
+    pub body_html: Option<String>,
+}
+
 /// Input: reply to an existing message via SMTP
 ///
 /// Fetches the original message via IMAP to build proper reply headers

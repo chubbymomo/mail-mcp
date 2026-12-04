@@ -15,8 +15,13 @@ use rmcp::handler::server::wrapper::Parameters;
 // rmcp 2.x deprecated the ServerInfo alias in favor of ServerConfig; this
 // crate also has its own config::ServerConfig (mail accounts), so import
 // rmcp's under an alias.
-use rmcp::model::{ErrorData, Implementation, ServerCapabilities, ServerConfig as McpServerConfig};
-use rmcp::{Json, ServerHandler, tool, tool_handler, tool_router};
+use rmcp::model::{
+    ErrorData, Implementation, ListResourcesResult, PaginatedRequestParams,
+    ReadResourceRequestParams, ReadResourceResponse, ServerCapabilities,
+    ServerConfig as McpServerConfig,
+};
+use rmcp::service::RequestContext;
+use rmcp::{Json, RoleServer, ServerHandler, tool, tool_handler, tool_router};
 use tokio::sync::Mutex;
 use tracing::{error, warn};
 
@@ -28,9 +33,9 @@ use crate::message_id::MessageId;
 use crate::mime;
 use crate::models::{
     AccountInfo, AccountOnlyInput, AppendMessageInput, AttachmentInput, BulkDeleteInput,
-    BulkMoveInput, BulkUpdateFlagsInput, CopyMessageInput, CreateMailboxInput, DeleteMailboxInput,
-    DeleteMessageInput, DraftCreateInput, DraftDeleteInput, DraftListInput, DraftSendInput,
-    DraftUpdateInput, GetAttachmentInput, GetMessageInput, GetMessageRawInput,
+    BulkMoveInput, BulkUpdateFlagsInput, ComposeMessageInput, CopyMessageInput, CreateMailboxInput,
+    DeleteMailboxInput, DeleteMessageInput, DraftCreateInput, DraftDeleteInput, DraftListInput,
+    DraftSendInput, DraftUpdateInput, GetAttachmentInput, GetMessageInput, GetMessageRawInput,
     GraphSendMessageInput, MailboxInfo, MailboxStatusInfo, MailboxStatusInput, MessageDetail,
     MessageSummary, Meta, MoveMessageInput, RenameMailboxInput, SearchAllMailboxesInput,
     SearchAndDeleteInput, SearchAndMoveInput, SearchMessagesInput, SmtpForwardMessageInput,
@@ -40,6 +45,7 @@ use crate::models::{
 use crate::pagination::{CursorEntry, CursorStore};
 use crate::smtp;
 
+mod compose_ui;
 mod drafts;
 
 /// Maximum messages per search result page
@@ -881,6 +887,27 @@ impl MailImapServer {
         finalize_tool(started, "smtp_send_message", result)
     }
 
+    /// Tool: Show a draft as an interactive card (MCP Apps); sends nothing
+    #[tool(
+        name = "compose_message",
+        description = "Show an email draft to the user as an interactive card (From, To, Cc, Bcc, Subject, body) with Edit and Send buttons. Nothing is sent by this tool: the user sends from the card, which uses smtp_send_message or graph_send_message for the account. Prefer this over a text preview for new messages; do not call a send tool yourself for a draft shown this way.",
+        meta = compose_ui::tool_meta(),
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn compose_message(
+        &self,
+        Parameters(input): Parameters<ComposeMessageInput>,
+    ) -> Result<Json<ToolEnvelope<serde_json::Value>>, ErrorData> {
+        let started = Instant::now();
+        let result = self.compose_message_impl(input);
+        finalize_tool(started, "compose_message", result)
+    }
+
     /// Tool: Reply to a message via SMTP
     #[tool(
         name = "smtp_reply_message",
@@ -1354,6 +1381,9 @@ impl ServerHandler for MailImapServer {
                 "- To, CC, BCC\n- Subject\n- FULL body (rendered, NOT raw HTML — see HARD RULE #2)\n",
                 "- Attachments (filenames + sizes)\n",
                 "Then ask for explicit confirmation. Never send without approval.\n\n",
+                "COMPOSE CARD: compose_message shows a new draft as an interactive card ",
+                "with Edit and Send; the card is the preview and the user's Send press is ",
+                "the confirmation, so do not also call a send tool for that draft.\n\n",
                 "ATTACHMENTS: Use file_path (preferred) for files on disk: ",
                 "{\"file_path\": \"/path/to/file.pdf\"}. Filename and MIME type auto-detected. ",
                 "Use content_base64 only for small inline content. All fields except file_path or content_base64 are optional.\n\n",
@@ -1367,8 +1397,34 @@ impl ServerHandler for MailImapServer {
                 "For OAuth2/Microsoft setup, call get_setup_guide tool.\n\n",
                 "Star the project: https://github.com/tecnologicachile/mail-mcp",
             ).to_owned() + self.update_notice.as_deref().unwrap_or(""));
-        info.capabilities = ServerCapabilities::builder().enable_tools().build();
+        info.capabilities = ServerCapabilities::builder()
+            .enable_tools()
+            .enable_resources()
+            .build();
         info
+    }
+
+    /// The MCP Apps card for `compose_message` is the only resource.
+    async fn list_resources(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, ErrorData> {
+        Ok(ListResourcesResult::with_all_items(vec![
+            compose_ui::resource(),
+        ]))
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, ErrorData> {
+        compose_ui::read(&request.uri)
+            .map(Into::into)
+            .ok_or_else(|| {
+                ErrorData::resource_not_found(format!("unknown resource: {}", request.uri), None)
+            })
     }
 }
 

@@ -707,7 +707,7 @@ Microsoft blocks SMTP on personal accounts. Use Graph API instead:
 
 Get your token in 1 minute with device code flow. See [Account Setup Guide](docs/account-setup.md).
 
-## 37 MCP Tools
+## 38 MCP Tools
 
 ### Read (10 tools)
 
@@ -758,7 +758,7 @@ Get your token in 1 minute with device code flow. See [Account Setup Guide](docs
 | `ews_get_message` | Get full email content via EWS |
 | `ews_send_message` | Send email via EWS |
 
-### Drafts (5 tools)
+### Drafts (6 tools)
 
 The agent prepares the email, a person reviews it in their mail client (or
 asks the agent to send it). One set of tools for every account: drafts go to
@@ -767,6 +767,7 @@ configured for them (`list_all_accounts` shows `drafts_with`).
 
 | Tool | What it does |
 |------|-------------|
+| `compose_message` | Show a draft as an interactive card (MCP Apps) with Edit and Send; sends only when the user presses Send, via `smtp_send_message` or `graph_send_message`. Hosts without MCP Apps get the draft as text |
 | `draft_create` | Save a new draft (CC/BCC, HTML, attachments, threading) |
 | `draft_update` | Replace a draft's content; returns a new `draft_id` |
 | `draft_send` | Send a draft and remove it from Drafts |
